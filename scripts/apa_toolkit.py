@@ -204,12 +204,26 @@ def _total_value(words, left, right, top, bottom):
             and top <= (w['top'] + w['bottom']) / 2 < bottom
             and w.get('non_stroking_color') not in ((1, 1, 1), (1,))
             and w['text'].strip().isdigit()]
-    red = [w for w in hits if _is_red(w.get('non_stroking_color'))]
-    candidates = red or hits
-    values = {w['text'].strip() for w in candidates}
-    if len(values) > 1:
+    # Corrections are written in coloured ink (red, blue, ...) over the
+    # printed grey figures. A correction beats the printed number.
+    def is_correction(w):
+        c = w.get('non_stroking_color')
+        if not isinstance(c, (tuple, list)) or len(c) != 3:
+            return False
+        r, g, b = c
+        return (max(r, g, b) - min(r, g, b)) >= 0.2  # saturated = pen, not print
+
+    printed = [w for w in hits if not is_correction(w)]
+    corrections = [w for w in hits if is_correction(w)]
+    printed_values = {w['text'].strip() for w in printed}
+    correction_values = {w['text'].strip() for w in corrections}
+    if len(correction_values) > 1:
         raise ValueError('ambiguous totals cell; review the source scoresheet')
-    return (next(iter(values)) if values else ''), bool(red)
+    if len(correction_values) == 1:
+        return (next(iter(correction_values)), True)
+    if len(printed_values) > 1:
+        raise ValueError('ambiguous totals cell; review the source scoresheet')
+    return (next(iter(printed_values)) if printed_values else ''), bool(corrections)
 
 
 def _has_label(words, top, bottom, first, second):
