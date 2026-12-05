@@ -45,8 +45,7 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
   const [pdfList, setPdfList] = useState<{ name: string; path: string; mtime: number }[]>([]);
   const [selectedPdf, setSelectedPdf] = useState('');
   const nowD = new Date();
-  const defYear = nowD.getMonth() >= 10 ? String(nowD.getFullYear() + 1) : String(nowD.getFullYear());
-  const defSession = nowD.getMonth() === 11 || nowD.getMonth() <= 4 ? 'spring' : nowD.getMonth() <= 7 ? 'summer' : 'fall';
+  const defSession = nowD.getMonth() <= 5 ? 'spring' : nowD.getMonth() <= 7 ? 'summer' : 'fall';
   const [year, setYear] = useState(() => {
     if (typeof window === 'undefined') return defYear;
     return localStorage.getItem('jarvis_apa_year') || defYear;
