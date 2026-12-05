@@ -452,11 +452,12 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
     """Pair up the two copies of every team match and reconcile them."""
     sheets = [parse_sheet(p) for p in source_sheets(folder)]
     errors = [f'{s.path.name}: {s.error}' for s in sheets if s.error]
-    # Jarvis: sheets with unreadable matches are skipped and reported,
-    # never aborting the whole batch - the operator reviews afterwards.
+    # Jarvis/league-operator fix: a sheet that cannot be parsed is skipped
+    # and reported - the batch continues, the operator reviews it after.
     for s in sheets:
         if s.error:
             print(f'REVIEW NEEDED: {s.path.name}: {s.error}', flush=True)
+    sheets = [s for s in sheets if not s.error and s.matches]
     sheets = [s for s in sheets if not s.error and s.matches]
 
     groups: dict[tuple, list[Sheet]] = {}
@@ -1066,14 +1067,27 @@ def run_gui() -> None:
             league_var.set(p)
     ttk.Button(frm, text="Browse…", command=browse_dir).grid(row=3, column=2, **pad)
 
+    # Season: Year + Session — sheets file into <league>\<year>\<session>\...
+    month = __import__('datetime').date.today().month
+    year_var = tk.StringVar(value=str(__import__('datetime').date.today().year))
+    session_var = tk.StringVar(value='spring' if month <= 5 else 'summer' if month <= 7 else 'fall')
+    ttk.Label(frm, text="3.  Year / Session").grid(row=4, column=0, sticky="w", **pad)
+    season_row = ttk.Frame(frm)
+    season_row.grid(row=4, column=1, columnspan=2, sticky="w", padx=12)
+    ttk.Entry(season_row, textvariable=year_var, width=12).pack(side="left")
+    ttk.Label(season_row, text="   ").pack(side="left")
+    ttk.Entry(season_row, textvariable=session_var, width=16).pack(side="left")
+    ttk.Label(season_row, foreground="#777", font=("Segoe UI", 8),
+              text="   sheets go into <league>\\<year>\\<session>\\<division>\\Week N").pack(side="left")
+
     ttk.Label(frm, foreground="#777", font=("Segoe UI", 8),
-              text="Division and week folders are created here automatically. "
+              text="Division and week folders are created inside the year and session. "
                    "Leave the PDF blank to just red-line sheets already filed.").grid(
-        row=4, column=1, sticky="w", padx=12)
+        row=5, column=1, sticky="w", padx=12)
 
     # Options
     opts = ttk.LabelFrame(frm, text="Options", padding=10)
-    opts.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 6))
+    opts.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=(14, 6))
     ttk.Checkbutton(opts, text="Split the PDF into per-team sheets",
                     variable=do_split).grid(row=0, column=0, sticky="w", columnspan=4)
     ttk.Checkbutton(opts, text="Attach a red-line page to each sheet",
@@ -1126,7 +1140,8 @@ def run_gui() -> None:
     def work() -> None:
         try:
             rules = Rules(innings=inn_rule.get(), defensive=ds_rule.get())
-            league = Path(league_var.get()).expanduser()
+            league = (Path(league_var.get()).expanduser()
+                      / year_var.get().strip() / session_var.get().strip())
             pdf = Path(pdf_var.get()).expanduser() if pdf_var.get().strip() else None
 
             if not league_var.get().strip():
@@ -1222,7 +1237,8 @@ def run_gui() -> None:
         if not league_var.get().strip():
             messagebox.showinfo(APP_NAME, "Choose your league folder first.")
             return
-        open_nexus_helper(root, Path(league_var.get()).expanduser())
+        open_nexus_helper(root, Path(league_var.get()).expanduser()
+                          / year_var.get().strip() / session_var.get().strip())
 
     btn_row = ttk.Frame(frm)
     btn_row.grid(row=8, column=2, sticky="e", padx=12, pady=(4, 0))
