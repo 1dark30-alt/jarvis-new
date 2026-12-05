@@ -233,7 +233,7 @@ export async function POST(req: NextRequest) {
         const defYear = nowD.getMonth() >= 10 ? String(nowD.getFullYear() + 1) : String(nowD.getFullYear());
         const year = String(a.year ?? '').trim() || defYear;
         const month = nowD.getMonth();
-        const defSession = month === 11 || month <= 4 ? 'Spring' : month <= 7 ? 'Summer' : 'Fall';
+        const defSession = month === 11 || month <= 4 ? 'spring' : month <= 7 ? 'summer' : 'fall';
         const session = String(a.session ?? '').trim() || defSession;
         const seasonRoot = path.join(league, year, session);
         fs.mkdirSync(seasonRoot, { recursive: true });
@@ -245,7 +245,7 @@ export async function POST(req: NextRequest) {
         // Consolidate everything into <league>\<Year>\<Session>\<Division>\Week N.
         const nowD = new Date();
         const defYearM = nowD.getMonth() >= 10 ? nowD.getFullYear() + 1 : nowD.getFullYear();
-        const defSessionM = nowD.getMonth() === 11 || nowD.getMonth() <= 4 ? 'Spring' : nowD.getMonth() <= 7 ? 'Summer' : 'Fall';
+        const defSessionM = nowD.getMonth() === 11 || nowD.getMonth() <= 4 ? 'spring' : nowD.getMonth() <= 7 ? 'summer' : 'fall';
         // Walks the whole league tree for Week directories whose path does not
         // already sit under Year/Session, moves the files that are missing
         // from the target, and deletes exact duplicates. Never overwrites.
