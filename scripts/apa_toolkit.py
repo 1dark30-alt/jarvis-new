@@ -12,9 +12,10 @@ and does three jobs:
   3. ATTACH - add a red-line summary page to each team's sheet
 
 Each match is filed twice, once per team, and the counting columns rarely agree.
-The red line applies your league's rules (by default innings keep the LOWER of
-the two figures and defensive shots the HIGHER) and prints anything it had to
-reconcile in RED so it can be checked at a glance.
+The yellow totals boxes are authoritative: red replacement figures take
+precedence over the printed innings and defensive-shot totals.
+Redline N/A matches instead use the lower innings and higher defensive shots
+from the two team copies.
 
 Nothing is ever overwritten: originals stay untouched and existing files are
 skipped rather than replaced.
@@ -33,7 +34,7 @@ from datetime import date
 from pathlib import Path
 
 APP_NAME = "APA Scoresheet Toolkit"
-APP_VERSION = "1.5"
+APP_VERSION = "1.7.1"
 
 
 def _app_dir() -> Path:
@@ -72,7 +73,7 @@ except ImportError:
 # the member number with no space, an added player is prefixed "+", and a player
 # with no established skill level shows a dash ("-/2") - all must still parse.
 IDENT_RE = re.compile(
-    r"^(?P<t>\d{2})\s+\+?\s*(?P<name>.*?)\s*(?P<mem>\d{5,6})\s+(?P<sl>[\d\-]+/\d+)(?:\s|$)")
+    r"^(?P<t>\d{2})\s*\+?\s*(?P<name>.*?)\s*(?P<mem>\d{5,6})\s+(?P<sl>[\d\-]+/\d+)(?:\s|$)")
 
 SHEET_NAME_RE = re.compile(r"^\d{4,6} week \d+$", re.I)
 
@@ -90,6 +91,9 @@ class PlayerLine:
     BR: str = ""
     S8: int = 0     # scratch on the 8
     E8: int = 0     # early 8
+    DS_redlined: bool = False
+    INN: str = ''
+    INN_redlined: bool = False
 
     @property
     def SL(self) -> str:
@@ -101,6 +105,9 @@ class MatchLine:
     number: int
     INN: str = ""
     players: list[PlayerLine] = field(default_factory=list)
+    INN_redlined: bool = False
+    total_default: bool = False
+    redline_na: bool = False
 
 
 @dataclass
@@ -184,6 +191,41 @@ def _value_at(ws, x_centre: float, span: float = 11.0) -> str:
     return min(hits, key=lambda w: abs(w["x0"] - x_centre))["text"].strip()
 
 
+def _is_red(color) -> bool:
+    if not isinstance(color, (tuple, list)) or len(color) != 3:
+        return False
+    r, g, b = color
+    return r > 0.45 and r > g * 1.5 and r > b * 1.5
+
+
+def _total_value(words, left, right, top, bottom):
+    """Read one totals cell, preferring a red replacement (including zero)."""
+    hits = [w for w in words if left <= (w['x0'] + w['x1']) / 2 < right
+            and top <= (w['top'] + w['bottom']) / 2 < bottom
+            and w.get('non_stroking_color') not in ((1, 1, 1), (1,))
+            and w['text'].strip().isdigit()]
+    red = [w for w in hits if _is_red(w.get('non_stroking_color'))]
+    candidates = red or hits
+    values = {w['text'].strip() for w in candidates}
+    if len(values) > 1:
+        raise ValueError('ambiguous totals cell; review the source scoresheet')
+    return (next(iter(values)) if values else ''), bool(red)
+
+
+def _has_label(words, top, bottom, first, second):
+    # Handwritten labels have offset white outline copies and a slightly
+    # sloped baseline. Match the foreground words spatially, not reading order.
+    words = [w for w in words if top <= w['top'] < bottom
+             and w.get('non_stroking_color') not in ((1, 1, 1), (1,))]
+    return any(abs(a['top'] - b['top']) < 12 and 0 <= b['x0'] - a['x1'] < 20
+               for a in words if a['text'].lower() == first
+               for b in words if b['text'].lower() == second)
+
+
+def _has_total_default(words, top, bottom):
+    return _has_label(words, top, bottom, 'total', 'default')
+
+
 def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
     """
     Read one scoresheet page.
@@ -199,6 +241,7 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
             page = pdf.pages[page_index]
             rows = _rows(page)
             text = page.extract_text() or ""
+            total_words = page.extract_words(extra_attrs=['non_stroking_color'])
     except Exception as exc:
         sheet.error = f"could not open: {exc}"
         return sheet
@@ -216,7 +259,8 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
     for line in text.splitlines()[:6]:
         d = re.search(r"^(.*?)\s+Week (\d+) of (\d+)", line)
         if d:
-            sheet.division = re.split(r"\s[^\w\s]\s", d.group(1).strip())[0].strip()
+            heading = re.sub(r'^#\d+\s*[^\w\s]\s*', '', d.group(1).strip())
+            sheet.division = re.split(r"\s[^\w\s]\s", heading)[0].strip()
             sheet.week = d.group(2)
             break
 
@@ -224,6 +268,8 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
     a = re.search(r"Away Team \((\d+)\)", text)
     sheet.home = h.group(1) if h else ""
     sheet.away = a.group(1) if a else ""
+    if not sheet.home and len(sheet.teams) == 2:
+        sheet.home, sheet.away = [re.search(r'\((\d+)\)', t).group(1) for t in sheet.teams]
 
     # Roster, used to repair names the match grid clips
     roster: dict[str, str] = {}
@@ -233,6 +279,10 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
 
     sp = re.search(r"Sportsmanship\s+Points:\s*(\d+)", text)
     sheet.sportsmanship_given = sp.group(1) if sp else ""
+    if not sp:
+        stars = re.search(r'SPORTSMANSHIP\s+([\u2605\s]+)', text)
+        if stars:
+            sheet.sportsmanship_given = str(stars.group(1).count('\u2605'))
 
     cols = _totals_columns(rows)
     if not cols:
@@ -249,7 +299,7 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
 
     found = []
     for top, ws in rows:
-        left = [w for w in ws if id_left <= w["x0"] < id_right]
+        left = [w for w in ws if id_left <= w["x0"] < id_right and w.get('upright', True)]
         if not left:
             continue
         joined = " ".join(w["text"] for w in left).strip()
@@ -266,8 +316,21 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
         )))
 
     found.sort(key=lambda t: t[0])
-    for n, (pair_a, pair_b) in enumerate(zip(found[0::2], found[1::2]), start=1):
-        match = MatchLine(number=n)
+    headers = [top for top, ws in rows
+               if any(w['text'] == 'T#' for w in ws)
+               and any(w['text'].startswith('SL/GMW') for w in ws)]
+    for n, start in enumerate(headers, start=1):
+        end = headers[n] if n < len(headers) else float('inf')
+        match = MatchLine(number=n, total_default=_has_total_default(total_words, start, end),
+                          redline_na=_has_label(total_words, start, end, 'redline', 'n/a'))
+        players = [p for p in found if start <= p[0] < end]
+        if len(players) != 2:
+            if match.total_default:
+                sheet.matches.append(match)
+                continue
+            sheet.error = f'match {n}: could not read both player rows; summary not generated'
+            return sheet
+        pair_a, pair_b = players
         inn_seen = []
         for top, ws, pl in (pair_a, pair_b):
             pl.DS = _value_at(ws, cols["DS"])
@@ -288,6 +351,44 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
                         break
         match.INN = inn_seen[0] if inn_seen else ""
 
+        # The totals grid has a merged innings cell and two DS cells. Read
+        # color separately from the identity rows so below-line corrections
+        # do not get mistaken for an extra player or concatenated with totals.
+        gap = cols['DS'] - cols['INN']
+        inn_left = cols['INN'] - gap / 2 + 5
+        inn_right = (cols['INN'] + cols['DS']) / 2 + 5
+        ds_right = (cols['DS'] + cols['GW']) / 2 + 5
+        row_gap = pair_b[0] - pair_a[0]
+        cell_top = pair_a[0] - 2
+        cell_mid = pair_b[0] - 2
+        cell_bottom = pair_b[0] + row_gap - 2
+        try:
+            red_innings = [w for w in total_words if _is_red(w.get('non_stroking_color'))
+                           and inn_left <= (w['x0'] + w['x1']) / 2 < inn_right
+                           and cell_top <= (w['top'] + w['bottom']) / 2 < cell_bottom
+                           and w['text'].isdigit()]
+            separate_innings = len({w['text'] for w in red_innings}) > 1
+            innings_words = ([w for w in total_words if not _is_red(w.get('non_stroking_color'))]
+                             if separate_innings else total_words)
+            match.INN, match.INN_redlined = _total_value(
+                innings_words, inn_left, inn_right, cell_top, cell_bottom)
+            for pl, lo, hi in ((match.players[0], cell_top, cell_mid),
+                               (match.players[1], cell_mid, cell_bottom)):
+                pl.DS, pl.DS_redlined = _total_value(total_words, inn_right, ds_right, lo, hi)
+                if separate_innings:
+                    pl.INN, pl.INN_redlined = _total_value(red_innings, inn_left, inn_right, lo, hi)
+                labels = ['INN', 'DS', 'GW', 'MPE', '8OB', '8BR']
+                for attr, label in [('GW', 'GW'), ('MPE', 'MPE'), ('OB', '8OB'), ('BR', '8BR')]:
+                    idx = labels.index(label)
+                    left = (cols[labels[idx - 1]] + cols[label]) / 2 + 5
+                    right = ((cols[label] + cols[labels[idx + 1]]) / 2 + 5
+                             if idx + 1 < len(labels) else cols[label] + 20)
+                    value, _ = _total_value(total_words, left, right, lo, hi)
+                    setattr(pl, attr, value)
+        except ValueError as exc:
+            sheet.error = f'match {n}: {exc}'
+            return sheet
+
         # Give each marker to whichever of the two players sits nearest below it
         lo, hi = pair_a[0] - 14, pair_b[0] + 14
         for mk in marks:
@@ -299,6 +400,8 @@ def parse_sheet(path: Path, page_index: int = 0) -> Sheet:
 
         sheet.matches.append(match)
 
+    if not sheet.matches:
+        sheet.error = 'no matches could be read; scoresheet layout needs review'
     return sheet
 
 
@@ -315,20 +418,15 @@ def _num(v):
 
 @dataclass
 class Rules:
-    """
-    Standard operating procedure for APA league operators: when the two teams'
-    copies of a match disagree, innings take the LOWER figure and defensive
-    shots the HIGHER. Fixed rather than configurable - it is the same for every
-    league, and an operator quietly flipping it would corrupt their stats.
-    """
-    innings: str = "lower"
-    defensive: str = "higher"
+    """Use published totals, never recompute the lower/higher reconciliation."""
+    innings: str = "published"
+    defensive: str = "published"
 
     def inn_pick(self, a, b):
-        return min(a, b)
+        return a
 
     def ds_pick(self, a, b):
-        return max(a, b)
+        return a
 
 
 def source_sheets(folder: Path) -> list[Path]:
@@ -339,6 +437,12 @@ def source_sheets(folder: Path) -> list[Path]:
 def redline_folder(folder: Path, rules: Rules) -> list[dict]:
     """Pair up the two copies of every team match and reconcile them."""
     sheets = [parse_sheet(p) for p in source_sheets(folder)]
+    errors = [f'{s.path.name}: {s.error}' for s in sheets if s.error]
+    # Jarvis: sheets with unreadable matches are skipped and reported,
+    # never aborting the whole batch - the operator reviews afterwards.
+    for s in sheets:
+        if s.error:
+            print(f'REVIEW NEEDED: {s.path.name}: {s.error}', flush=True)
     sheets = [s for s in sheets if not s.error and s.matches]
 
     groups: dict[tuple, list[Sheet]] = {}
@@ -379,17 +483,23 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
         for ma in a.matches:
             key = frozenset(p.member for p in ma.players)
             mb = b_by_players.get(key) if b else None
+            if b and not ma.players:
+                mb = next((m for m in b.matches if m.number == ma.number), None)
             if b and mb is None:
                 entry["notes"].append(
                     f"match {ma.number} ({', '.join(p.name for p in ma.players)}) "
                     f"is not on {b.path.name} - not cross-checked")
 
+            redline_na = ma.redline_na or bool(mb and mb.redline_na)
             inn_a, inn_b = _num(ma.INN), _num(mb.INN) if mb else None
             if inn_a is not None and inn_b is not None:
-                inn_final, inn_conf = rules.inn_pick(inn_a, inn_b), inn_a != inn_b
+                inn_final = inn_b if mb.INN_redlined and not ma.INN_redlined else inn_a
+                inn_conf = inn_a != inn_b
             else:
                 inn_final = inn_a if inn_a is not None else inn_b
                 inn_conf = False
+            if redline_na:
+                inn_final = min((v for v in (inn_a, inn_b) if v is not None), default=None)
 
             lag_conflict = bool(
                 mb and len(ma.players) == len(mb.players) == 2
@@ -397,10 +507,32 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
 
             row = {"match": ma.number, "INN": inn_final if inn_final is not None else "",
                    "INN_copies": (inn_a, inn_b), "INN_conflict": inn_conf,
-                   "lag_conflict": lag_conflict, "players": []}
+                   "lag_conflict": lag_conflict, "players": [],
+                   "total_default": ma.total_default or bool(mb and mb.total_default)}
+            row['redline_na'] = redline_na
+            if redline_na:
+                entry['notes'].append(f'Match {ma.number}: Redline N/A - lowest innings / highest defensive shots')
+            shared_conflict = bool(not redline_na and inn_conf and ma.INN_redlined == mb.INN_redlined
+                                   and not any(p.INN for p in ma.players + mb.players))
+            row['review_required'] = shared_conflict
+            if shared_conflict:
+                entry['notes'].append(f'Match {ma.number}: published innings differ; review before input')
 
             for pa in ma.players:
                 pb = next((x for x in mb.players if x.member == pa.member), None) if mb else None
+                player_inn_a = _num(pa.INN if pa.INN else ma.INN)
+                player_inn_b = _num(pb.INN if pb and pb.INN else mb.INN) if mb else None
+                red_a = pa.INN_redlined or ma.INN_redlined
+                red_b = bool(mb and (mb.INN_redlined or (pb and pb.INN_redlined)))
+                player_inn = (player_inn_b if player_inn_a is None or (red_b and not red_a)
+                              else player_inn_a)
+                player_inn_conf = (player_inn_a is not None and player_inn_b is not None
+                                   and player_inn_a != player_inn_b)
+                if redline_na:
+                    player_inn = min((v for v in (player_inn_a, player_inn_b) if v is not None), default=None)
+                if not redline_na and player_inn_conf and red_a == red_b:
+                    row['review_required'] = True
+                    entry['notes'].append(f'Match {ma.number}, {pa.member}: published innings differ; review before input')
 
                 def pick(attr, how):
                     va = _num(getattr(pa, attr))
@@ -414,6 +546,13 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
                     return how(va, vb), va != vb
 
                 ds, ds_conf = pick("DS", rules.ds_pick)
+                if pb and pb.DS_redlined and not pa.DS_redlined:
+                    ds = _num(pb.DS)
+                if redline_na:
+                    ds, ds_conf = pick('DS', max)
+                if not redline_na and ds_conf and pa.DS_redlined == pb.DS_redlined:
+                    row['review_required'] = True
+                    entry['notes'].append(f'Match {ma.number}, {pa.member}: published DS differ; review before input')
                 gw, gw_conf = pick("GW", max)
                 pts, pts_conf = pick("MPE", max)
                 ob, ob_conf = pick("OB", max)
@@ -424,6 +563,8 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
                 row["players"].append({
                     "slot": pa.slot, "name": pa.name, "member": pa.member,
                     "SL": pa.SL, "sl_gmw": pa.sl_gmw,
+                    'INN': player_inn if player_inn is not None else '',
+                    'INN_conflict': player_inn_conf,
                     "DS": ds, "DS_copies": (_num(pa.DS), _num(pb.DS) if pb else None),
                     "DS_conflict": ds_conf,
                     "GW": gw, "GW_conflict": gw_conf,
@@ -447,7 +588,7 @@ def redline_folder(folder: Path, rules: Rules) -> list[dict]:
                     needed = int(row["players"][0]["sl_gmw"].split("/")[1])
                 except (ValueError, IndexError, AttributeError):
                     needed = None
-                row["rackless"] = (lost == 0 and needed is not None and won >= needed)
+                row["rackless"] = (not row['total_default'] and lost == 0 and needed is not None and won >= needed)
 
             entry["matches"].append(row)
         report.append(entry)
@@ -516,7 +657,8 @@ BAND = (0.945, 0.955, 0.945)
 COLS = [("Match", 44, "l", 52), ("Player #", 100, "r", 46), ("S/L", 152, "r", 26),
         ("IN", 184, "r", 30), ("DS", 220, "r", 30), ("Wins", 256, "r", 34),
         ("PTS", 296, "r", 30), ("8OB", 332, "r", 32), ("B&R", 370, "r", 32),
-        ("S8", 408, "r", 26), ("E8", 440, "r", 26), ("Player", 476, "l", 92)]
+        ("S8", 408, "r", 26), ("E8", 440, "r", 26),
+        ("Default", 470, "l", 38), ("Player", 512, "l", 56)]
 
 
 def _t(page, x, y, s, size=9, bold=False, color=INK, align="l", width=0):
@@ -553,8 +695,7 @@ def draw_redline_page(doc, entry: dict, rules: Rules) -> None:
     _t(page, 44, y, "Figures as entered in match input. Players are in scoresheet "
                     "order - the first player won the lag.", size=8.5, color=MUTED)
     y += 11
-    _t(page, 44, y, f"RED = the two team copies disagreed - innings keep the "
-                    f"{rules.innings} figure, defensive shots the {rules.defensive}.",
+    _t(page, 44, y, "IN / DS use published totals; red replacements take priority. RED = copies differ.",
        size=8.5, color=RED)
     y += 18
 
@@ -565,24 +706,29 @@ def draw_redline_page(doc, entry: dict, rules: Rules) -> None:
     y += 20
 
     for mt in entry["matches"]:
+        if not mt['players'] and mt.get('total_default'):
+            _t(page, 44, y, f"Match {mt['match']} - TOTAL DEFAULT (select in Nexus)",
+               size=9, bold=True, color=RED)
+            y += 24
         for j, p in enumerate(mt["players"]):
             if y > 736:
                 page = doc.new_page(width=612, height=792)
                 y = 56
-            inn_red, ds_red = mt["INN_conflict"], p["DS_conflict"]
+            inn_red, ds_red = p.get('INN_conflict', mt['INN_conflict']), p["DS_conflict"]
             sl = p["SL"] if p["SL"] not in ("-", "") else "-"
             lag = " !" if (mt.get("lag_conflict") and j == 0) else ""
             cells = [
                 (f"Match {mt['match']}{lag}" if j == 0 else "", RED if lag else INK, j == 0),
                 (p["member"], INK, False),
                 (sl, RED if sl == "-" else INK, sl == "-"),
-                (mt["INN"], RED if inn_red else INK, inn_red),
+                (p.get('INN', mt['INN']), RED if inn_red else INK, inn_red),
                 (p["DS"], RED if ds_red else INK, ds_red),
                 (p["GW"], INK, False), (p["PTS"], INK, False),
                 (p["8OB"], INK, False), (p["8BR"], INK, False),
                 (p.get("S8") or "·", RED if p.get("S8") else MUTED, bool(p.get("S8"))),
                 (p.get("E8") or "·", RED if p.get("E8") else MUTED, bool(p.get("E8"))),
-                (p["name"][:22], MUTED, False),
+                ('Yes' if mt.get('total_default') else '-', RED if mt.get('total_default') else MUTED, False),
+                (p["name"][:10], MUTED, False),
             ]
             for (label, x, align, w), (val, col, bold) in zip(COLS, cells):
                 _t(page, x, y, val, size=9, bold=bold, color=col, align=align, width=w)
@@ -596,7 +742,10 @@ def draw_redline_page(doc, entry: dict, rules: Rules) -> None:
         page.draw_line(fitz.Point(44, y - 8), fitz.Point(568, y - 8), color=HAIR, width=0.6)
         y += 4
 
-    for note in entry["notes"][:2]:
+    for note in entry["notes"]:
+        if y > 710:
+            page = doc.new_page(width=612, height=792)
+            y = 56
         _t(page, 44, y + 6, "Note: " + note[:110], size=7.5, color=RED)
         y += 10
 
@@ -629,133 +778,26 @@ def attach_week(folder: Path, rules: Rules, log) -> int:
 #  Typing into Nexus match input
 # ═══════════════════════════════════════════════════════════════════════════
 #
-#  The match input page assigns an explicit tab order that stops on exactly
-#  four boxes per player:
-#
-#       Player #   ->   IN   ->   DS   ->   Wins   ->  (next player's row)
-#
-#  Skill level, PTS, 8OB and B&R are deliberately skipped (tabindex -1): Nexus
-#  works PTS out itself, and the others are only touched as exceptions.
-#
-#  Every handler on those fields is plain client-side JavaScript - the team
-#  roster is already in the page - so nothing has to be waited for between
-#  keystrokes.
+#  The paired browser companion targets actual fields, including 8OB and B&R
+#  outside the normal Tab order, and observes Nexus's asynchronous prompts.
 
-if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
-
-    _user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-    INPUT_KEYBOARD = 1
-    KEYEVENTF_KEYUP = 0x0002
-    KEYEVENTF_UNICODE = 0x0004
-    VK_TAB = 0x09
-
-    ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
-
-    class _KEYBDINPUT(ctypes.Structure):
-        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
-                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
-                    ("dwExtraInfo", ULONG_PTR)]
-
-    class _MOUSEINPUT(ctypes.Structure):
-        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
-                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
-
-    class _HARDWAREINPUT(ctypes.Structure):
-        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
-                    ("wParamH", wintypes.WORD)]
-
-    # MOUSEINPUT is the largest member; leaving it out makes the struct too
-    # small and SendInput rejects every call on a size check.
-    class _INPUTunion(ctypes.Union):
-        _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
-
-    class _INPUT(ctypes.Structure):
-        _fields_ = [("type", wintypes.DWORD), ("union", _INPUTunion)]
-
-    _user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
-    _user32.SendInput.restype = wintypes.UINT
-
-    def _send(inputs: list) -> None:
-        arr = (_INPUT * len(inputs))(*inputs)
-        sent = _user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
-        if sent != len(inputs):
-            raise OSError(f"SendInput sent {sent}/{len(inputs)} "
-                          f"(error {ctypes.get_last_error()})")
-
-    def _key_input(vk: int, scan: int, flags: int) -> _INPUT:
-        inp = _INPUT()
-        inp.type = INPUT_KEYBOARD
-        inp.union.ki = _KEYBDINPUT(vk, scan, flags, 0, 0)
-        return inp
-
-    def _char_events(ch: str) -> list:
-        return [_key_input(0, ord(ch), KEYEVENTF_UNICODE),
-                _key_input(0, ord(ch), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]
-
-    def _vk_events(vk: int) -> list:
-        return [_key_input(vk, 0, 0), _key_input(vk, 0, KEYEVENTF_KEYUP)]
-
-    # Candidate hotkeys, tried in order. F9 alone is very often already taken
-    # by something else on a busy machine (RegisterHotKey then fails with
-    # ERROR_HOTKEY_ALREADY_REGISTERED, 1409), so there has to be a fallback.
-    MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
-    HOTKEY_CANDIDATES = [
-        (MOD_NOREPEAT, 0x78, "F9"),
-        (MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, 0x78, "Ctrl+Shift+F9"),
-        (MOD_NOREPEAT, 0x77, "F8"),
-        (MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, 0x0D, "Ctrl+Shift+Enter"),
-        (MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, 0x20, "Ctrl+Alt+Space"),
-        (MOD_NOREPEAT, 0x13, "Pause"),
-    ]
-
-    def foreground_window() -> int:
-        return _user32.GetForegroundWindow()
-
-    def focus_window(hwnd: int) -> bool:
-        """Hand focus back to a window - allowed because we are foreground."""
-        if not hwnd:
-            return False
-        try:
-            _user32.ShowWindow(hwnd, 9)          # SW_RESTORE if minimised
-            return bool(_user32.SetForegroundWindow(hwnd))
-        except Exception:
-            return False
-
-    def type_row(values: list[str], delay: float = 0.012) -> None:
-        """Type each value followed by Tab, into whatever has focus."""
-        import time
-        for val in values:
-            for ch in str(val):
-                _send(_char_events(ch))
-                time.sleep(delay)
-            _send(_vk_events(VK_TAB))
-            time.sleep(delay * 3)   # let the field's onchange run
-
-    KEYS_AVAILABLE = True
-else:
-    KEYS_AVAILABLE = False
-    HOTKEY_CANDIDATES: list = []
-
-    def foreground_window() -> int:
-        return 0
-
-    def focus_window(hwnd: int) -> bool:
-        return False
-
-    def type_row(values, delay=0.0):
-        raise RuntimeError("Typing into Nexus is only supported on Windows.")
 
 
 def entry_rows(entry: dict) -> list[dict]:
     """Flatten one team match into the rows Nexus asks for, in order."""
     rows = []
     for mt in entry["matches"]:
+        if not mt['players'] and mt.get('total_default'):
+            rows.append({'match': mt['match'], 'member': '', 'name': 'TOTAL DEFAULT',
+                         'IN': '', 'DS': '', 'Wins': '', 'reconciled': False,
+                         'total_default': True, 'review_required': False,
+                         'exceptions': ['Select Total Default in Nexus'], 'typed': []})
         for j, p in enumerate(mt["players"]):
             exceptions = []
+            if mt.get('total_default'):
+                exceptions.append('Select Total Default in Nexus')
+            if mt.get('review_required'):
+                exceptions.append('Published totals differ: review source sheets')
             if str(p["8OB"]).isdigit() and int(p["8OB"]) > 0:
                 exceptions.append(f"8OB={p['8OB']}")
             if str(p["8BR"]).isdigit() and int(p["8BR"]) > 0:
@@ -765,13 +807,25 @@ def entry_rows(entry: dict) -> list[dict]:
             rows.append({
                 "match": mt["match"], "seat": j + 1,
                 "member": p["member"], "name": p["name"], "SL": p["SL"],
-                "IN": mt["INN"], "DS": p["DS"], "Wins": p["GW"],
+                "IN": p.get('INN', mt['INN']), "DS": p["DS"], "Wins": p["GW"],
                 "PTS": p["PTS"], "8OB": p["8OB"], "8BR": p["8BR"],
-                "reconciled": bool(mt["INN_conflict"] or p["DS_conflict"]),
+                "reconciled": bool(p.get('INN_conflict', mt['INN_conflict']) or p["DS_conflict"]),
+                'total_default': mt.get('total_default', False),
+                'review_required': mt.get('review_required', False),
                 "exceptions": exceptions,
-                "typed": [p["member"], mt["INN"], p["DS"], p["GW"]],
+                "typed": [p["member"], p.get('INN', mt['INN']), p["DS"], p["GW"]],
             })
     return rows
+
+
+def nexus_payload(entry: dict) -> dict:
+    """Only the selected match is exposed to the paired browser companion."""
+    keys = ('match', 'seat', 'member', 'name', 'IN', 'DS', 'Wins', '8OB', '8BR',
+            'total_default', 'review_required')
+    return {'schema': 1, 'teams': entry['teams'], 'home': entry['home'], 'away': entry['away'],
+            'week': entry['week'], 'bonus': {'home': 3, 'away': 3},
+            'sportsmanship': dict(entry.get('sportsmanship', {})),
+            'rows': [{key: row.get(key) for key in keys} for row in entry_rows(entry)]}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -960,8 +1014,8 @@ def run_gui() -> None:
     do_split = tk.BooleanVar(value=True)
     do_attach = tk.BooleanVar(value=True)
     do_patches = tk.BooleanVar(value=True)
-    inn_rule = tk.StringVar(value="lower")
-    ds_rule = tk.StringVar(value="higher")
+    inn_rule = tk.StringVar(value="published")
+    ds_rule = tk.StringVar(value="published")
 
     pad = {"padx": 12, "pady": 6}
     frm = ttk.Frame(root, padding=14)
@@ -1015,10 +1069,11 @@ def run_gui() -> None:
     ttk.Label(opts, text="When the two copies disagree (standard APA practice):",
               foreground="#555").grid(row=3, column=0, sticky="w",
                                       columnspan=4, pady=(10, 2))
-    ttk.Label(opts, text="innings keep the LOWER figure  ·  "
-                         "defensive shots keep the HIGHER",
+    ttk.Label(opts, text="Published IN / DS totals; red replacement values take priority",
               font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w",
                                                  columnspan=4)
+    ttk.Label(opts, text='Redline N/A: lowest innings / highest defensive shots',
+              foreground='#555').grid(row=5, column=0, sticky='w', columnspan=4)
 
     # Log
     log_frame = ttk.LabelFrame(frm, text="Progress", padding=6)
@@ -1180,197 +1235,111 @@ def run_gui() -> None:
 
 
 def open_nexus_helper(parent, league_folder: Path) -> None:
-    """
-    A small always-on-top list of the rows to key into Nexus.
-
-    Click into the Player # box on the Nexus page, then press F9. One row is
-    typed and the list advances, so the whole match is F9 ten times. Focus
-    never leaves the browser - that is why a global hotkey is used rather than
-    a button.
-    """
+    """Publish the selected match to the paired, local browser companion."""
+    import os
     import tkinter as tk
     from tkinter import ttk, messagebox
+    from nexus_bridge import NexusBridge
 
     folders = week_folders(league_folder)
     if not folders:
         messagebox.showwarning(APP_NAME, "No filed sheets found in that league folder.")
         return
+    try:
+        bridge = NexusBridge()
+    except OSError as exc:
+        messagebox.showerror(APP_NAME, f"Could not start the local Nexus connection: {exc}")
+        return
 
     win = tk.Toplevel(parent)
-    win.title("Type into Nexus")
-    win.geometry("560x560")
-    win.attributes("-topmost", True)
-
-    rules = Rules()
-    state = {"rows": [], "idx": 0}
-
-    top = ttk.Frame(win, padding=10)
+    win.title("Nexus Match Input")
+    win.geometry("850x540")
+    win.minsize(700, 430)
+    top = ttk.Frame(win, padding=12)
     top.pack(fill="x")
-    ttk.Label(top, text="Week").grid(row=0, column=0, sticky="w")
-    week_cb = ttk.Combobox(top, state="readonly", width=34,
-                           values=[f"{f.parent.name} — {f.name}" for f in folders])
-    week_cb.grid(row=0, column=1, sticky="ew", padx=6)
-    ttk.Label(top, text="Team match").grid(row=1, column=0, sticky="w", pady=(6, 0))
-    tm_cb = ttk.Combobox(top, state="readonly", width=34)
-    tm_cb.grid(row=1, column=1, sticky="ew", padx=6, pady=(6, 0))
     top.columnconfigure(1, weight=1)
-
-    lst = tk.Listbox(win, font=("Consolas", 10), activestyle="none")
-    lst.pack(fill="both", expand=True, padx=10, pady=8)
-
-    hint = ttk.Label(win, foreground="#555", wraplength=520, justify="left",
-                     text="Click into the Player # box for the highlighted row in Nexus, "
-                          "then press F9. Each press types Player #, IN, DS and Wins, "
-                          "then tabs to the next row.")
-    hint.pack(fill="x", padx=10)
-    status = ttk.Label(win, text="", foreground="#1B6B47")
-    status.pack(fill="x", padx=10, pady=(4, 10))
-
-    reports: dict[str, list] = {}
-
-    def load_week(*_):
-        folder = folders[week_cb.current()]
-        key = str(folder)
-        if key not in reports:
-            reports[key] = redline_folder(folder, rules)
-        tm_cb["values"] = [" vs ".join(e["teams"]) for e in reports[key]]
-        if tm_cb["values"]:
-            tm_cb.current(0)
-            load_match()
+    ttk.Label(top, text="Week").grid(row=0, column=0, sticky="w")
+    week_cb = ttk.Combobox(top, state="readonly",
+                          values=[f"{f.parent.name} - {f.name}" for f in folders])
+    week_cb.grid(row=0, column=1, sticky="ew", padx=8)
+    ttk.Label(top, text="Team match").grid(row=1, column=0, sticky="w", pady=8)
+    match_cb = ttk.Combobox(top, state="readonly")
+    match_cb.grid(row=1, column=1, sticky="ew", padx=8)
+    cols = ("match", "member", "name", "IN", "DS", "Wins", "8OB", "8BR", "default", "repeat")
+    table = ttk.Treeview(win, columns=cols, show="headings", selectmode="browse")
+    labels = ("Match", "Player #", "Player", "IN", "DS", "Wins", "8OB", "B&R", "Default", "Repeat")
+    for key, label in zip(cols, labels):
+        table.heading(key, text=label)
+        table.column(key, width=170 if key == "name" else 64, minwidth=45, stretch=key == "name")
+    table.pack(fill="both", expand=True, padx=12, pady=6)
+    table.tag_configure("manual", foreground="#b02020")
+    status = ttk.Label(win, text="Ready", wraplength=780)
+    status.pack(fill="x", padx=12, pady=8)
+    reports = {}
 
     def load_match(*_):
-        folder = folders[week_cb.current()]
-        entry = reports[str(folder)][tm_cb.current()]
-        state["rows"] = entry_rows(entry)
-        state["idx"] = 0
-        refresh()
-
-    def refresh():
-        lst.delete(0, "end")
-        for i, r in enumerate(state["rows"]):
-            mark = "▶" if i == state["idx"] else " "
-            flag = "  ⚠ " + ", ".join(r["exceptions"]) if r["exceptions"] else ""
-            star = "*" if r["reconciled"] else " "
-            lst.insert("end", f"{mark} M{r['match']}  {r['member']:>6}  IN {str(r['IN']):>3}  "
-                              f"DS {str(r['DS']):>3}  W {str(r['Wins']):>2} {star}  "
-                              f"{r['name'][:18]}{flag}")
-            if r["exceptions"]:
-                lst.itemconfig(i, foreground="#C62828")
-            elif r["reconciled"]:
-                lst.itemconfig(i, foreground="#0B6BCB")
-        if state["idx"] < len(state["rows"]):
-            lst.selection_clear(0, "end")
-            lst.selection_set(state["idx"])
-            lst.see(state["idx"])
-            status.configure(text=f"Row {state['idx'] + 1} of {len(state['rows'])} — press F9 to type it")
-        else:
-            status.configure(text="All rows typed. Check the page, then submit in Nexus.")
-
-    def type_current(from_button: bool = False):
-        if state["idx"] >= len(state["rows"]):
+        bridge.select(None)
+        table.delete(*table.get_children())
+        if match_cb.current() < 0:
             return
-        row = state["rows"][state["idx"]]
-        # Clicking the button puts focus on this window, so hand it back to
-        # whatever was in front before typing - otherwise the keystrokes land
-        # in the helper instead of the browser.
-        if from_button:
-            target = state.get("last_hwnd")
-            if not target:
-                status.configure(
-                    text="Click the Nexus field once first, then press this button.",
-                    foreground="#C62828")
-                return
-            focus_window(target)
-            time.sleep(0.25)
+        entry = reports[str(folders[week_cb.current()])][match_cb.current()]
+        rows = entry_rows(entry)
+        seen = set()
+        for row in rows:
+            repeat = row["member"] in seen
+            seen.add(row["member"])
+            table.insert("", "end", values=(
+                row["match"], row["member"], row["name"], row["IN"], row["DS"],
+                row["Wins"], row.get("8OB", ""), row.get("8BR", ""),
+                "Yes" if row["total_default"] else "", "Yes" if repeat else ""),
+                tags=("manual",) if row["total_default"] or row["review_required"] or repeat else ())
+        bridge.select(nexus_payload(entry))
+        status.configure(text=f"Ready: {len(rows)} player rows | Bonus points: 3 / 3")
+
+    def load_week(*_):
+        bridge.select(None)
+        key = str(folders[week_cb.current()])
         try:
-            type_row(row["typed"])
+            reports[key] = redline_folder(Path(key), Rules())
+            match_cb["values"] = [" vs ".join(e["teams"]) for e in reports[key]]
+            if reports[key]:
+                match_cb.current(0)
+                load_match()
+            else:
+                match_cb.set("")
+                table.delete(*table.get_children())
+                status.configure(text="No matches found.")
         except Exception as exc:
-            status.configure(text=f"Could not type: {exc}", foreground="#C62828")
-            return
-        if row["exceptions"]:
-            status.configure(text="Typed — now enter " + ", ".join(row["exceptions"])
-                                  + " by hand", foreground="#C62828")
-        state["idx"] += 1
-        refresh()
+            match_cb.set("")
+            match_cb["values"] = []
+            table.delete(*table.get_children())
+            status.configure(text=f"Could not load: {exc}")
 
-    def skip():
-        state["idx"] = min(state["idx"] + 1, len(state["rows"]))
-        refresh()
+    def copy_pairing():
+        win.clipboard_clear()
+        win.clipboard_append(bridge.pairing_code)
+        status.configure(text="Pairing code copied")
 
-    def back():
-        state["idx"] = max(state["idx"] - 1, 0)
-        refresh()
+    def open_companion():
+        folder = _app_dir() / "nexus_companion"
+        if folder.is_dir():
+            os.startfile(str(folder))
+        else:
+            messagebox.showerror(APP_NAME, f"Companion folder not found: {folder}")
 
-    btns = ttk.Frame(win, padding=(10, 0, 10, 10))
-    btns.pack(fill="x")
-    ttk.Button(btns, text="◀ Back", command=back).pack(side="left")
-    ttk.Button(btns, text="Skip ▶", command=skip).pack(side="left", padx=6)
-    type_btn = ttk.Button(btns, text="Type this row",
-                          command=lambda: type_current(from_button=True))
-    type_btn.pack(side="right")
-
+    buttons = ttk.Frame(win, padding=12)
+    buttons.pack(fill="x")
+    ttk.Button(buttons, text="Copy pairing code", command=copy_pairing).pack(side="left")
+    ttk.Button(buttons, text="Companion folder", command=open_companion).pack(side="left", padx=8)
+    ttk.Button(buttons, text="Setup guide",
+               command=lambda: os.startfile(str(_app_dir() / "NEXUS_SETUP.md"))).pack(side="left")
     week_cb.bind("<<ComboboxSelected>>", load_week)
-    tm_cb.bind("<<ComboboxSelected>>", load_match)
-    if folders:
-        week_cb.current(len(folders) - 1)
-        load_week()
-
-    # Remember which window was in front before this helper took focus, so the
-    # button can hand focus back to the browser before typing.
-    def track_foreground():
-        if not win.winfo_exists():
-            return
-        try:
-            hwnd = foreground_window()
-            mine = int(win.winfo_id())
-            root_mine = int(parent.winfo_id())
-            if hwnd and hwnd not in (mine, root_mine):
-                # walk up: winfo_id is a child HWND, so compare owning windows
-                state["last_hwnd"] = hwnd
-        except Exception:
-            pass
-        win.after(400, track_foreground)
-
-    stop = threading.Event()
-    if sys.platform == "win32":
-        def hotkey_loop():
-            WM_HOTKEY = 0x0312
-            chosen = None
-            for i, (mods, vk, label) in enumerate(HOTKEY_CANDIDATES, start=1):
-                if _user32.RegisterHotKey(None, i, mods, vk):
-                    chosen = (i, label)
-                    break
-            if chosen is None:
-                parent.after(0, lambda: hint.configure(
-                    foreground="#C62828",
-                    text="No hotkey was available on this PC. Click into the Nexus "
-                         "Player # box, then press “Type this row” — focus is handed "
-                         "back to the browser automatically."))
-                return
-
-            hk_id, label = chosen
-            parent.after(0, lambda: hint.configure(
-                foreground="#1B6B47",
-                text=f"Click into the Player # box in Nexus, then press {label}. "
-                     f"Each press types Player #, IN, DS and Wins and tabs on. "
-                     f"(The “Type this row” button works too.)"))
-            msg = wintypes.MSG()
-            try:
-                while not stop.is_set():
-                    if _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-                        if msg.message == WM_HOTKEY:
-                            parent.after(0, lambda: type_current(False))
-                    stop.wait(0.03)
-            finally:
-                _user32.UnregisterHotKey(None, hk_id)
-
-        threading.Thread(target=hotkey_loop, daemon=True).start()
-        track_foreground()
-
-    def on_close():
-        stop.set()
-        win.destroy()
-    win.protocol("WM_DELETE_WINDOW", on_close)
+    match_cb.bind("<<ComboboxSelected>>", load_match)
+    # Global SendInput hotkeys are deliberately not registered. F9 belongs to
+    # the foreground Nexus page, where the companion can verify every field.
+    win.bind("<Destroy>", lambda event: bridge.close() if event.widget == win else None)
+    week_cb.current(len(folders) - 1)
+    load_week()
 
 
 def run_cli(argv: list[str]) -> int:
