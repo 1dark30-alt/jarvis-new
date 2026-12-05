@@ -125,6 +125,7 @@ function listPdfCandidates(league: string, drop = ''): { name: string; path: str
 }
 
 function weekFolders(league: string): { name: string; division: string }[] {
+  // League → Year → Session → Division → Week N (Week sits four levels down).
   const out: { name: string; division: string }[] = [];
   const walk = (dir: string, depth: number) => {
     let entries: fs.Dirent[];
@@ -134,7 +135,7 @@ function weekFolders(league: string): { name: string; division: string }[] {
       const full = path.join(dir, e.name);
       if (/^week \d+$/i.test(e.name)) {
         out.push({ name: path.relative(league, full), division: path.relative(league, path.dirname(full)) });
-      } else if (depth < 3) {
+      } else if (depth < 5) {
         walk(full, depth + 1);
       }
     }
@@ -225,24 +226,30 @@ export async function POST(req: NextRequest) {
         if (!league) return NextResponse.json({ error: 'Set the league folder first.' }, { status: 400 });
         const pdf = path.resolve(String(a.pdfPath ?? '').trim());
         if (!fs.existsSync(pdf)) return NextResponse.json({ error: `No such file: ${pdf}` }, { status: 404 });
-        // Sheets file into <league>\<season>\<Division>\Week N.
-        const season = String(a.season ?? '').trim() || String(new Date().getFullYear());
-        const seasonRoot = path.join(league, season);
+        // Sheets file into <league>\<Year>\<Session>\<Division>\Week N.
+        const year = String(a.year ?? '').trim() || `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
+        const month = new Date().getMonth(); // 0 = Jan
+        const defSession = month <= 3 ? 'Spring' : month <= 7 ? 'Summer' : 'Fall';
+        const session = String(a.session ?? '').trim() || defSession;
+        const seasonRoot = path.join(league, year, session);
         fs.mkdirSync(seasonRoot, { recursive: true });
         const result = await runToolkit(['--cli', pdf, seasonRoot]);
-        return NextResponse.json({ ok: result.code === 0, output: result.output, code: result.code, season });
+        return NextResponse.json({ ok: result.code === 0, output: result.output, code: result.code, year, session });
       }
 
       case 'migrate': {
-        // Consolidate everything into <league>\<season>\<Division>\Week N.
-        // Walks ANY root-level folder for Week directories (at any depth),
-        // moves week files missing from the season copy, and deletes exact
-        // duplicates. Nothing is ever overwritten.
+        // Consolidate everything into <league>\<Year>\<Session>\<Division>\Week N.
+        // Walks the whole league tree for Week directories whose path does not
+        // already sit under Year/Session, moves the files that are missing
+        // from the target, and deletes exact duplicates. Never overwrites.
         const league = readLeagueFolder();
         if (!league) return NextResponse.json({ error: 'Set the league folder first.' }, { status: 400 });
-        const season = String(a.season ?? '').trim() || String(new Date().getFullYear());
-        const seasonRoot = path.join(league, season);
-        fs.mkdirSync(seasonRoot, { recursive: true });
+        const year = String(a.year ?? '').trim() || `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
+        const month = new Date().getMonth();
+        const defSession = month <= 3 ? 'Spring' : month <= 7 ? 'Summer' : 'Fall';
+        const session = String(a.session ?? '').trim() || defSession;
+        const target = path.join(league, year, session);
+        fs.mkdirSync(target, { recursive: true });
 
         const moved: string[] = [];
         const dupesRemoved: string[] = [];
@@ -251,7 +258,7 @@ export async function POST(req: NextRequest) {
         };
 
         const mergeWeek = (weekDir: string, division: string, weekName: string) => {
-          const dest = path.join(seasonRoot, division, weekName);
+          const dest = path.join(target, division, weekName);
           for (const f of fs.readdirSync(weekDir)) {
             const src = path.join(weekDir, f);
             if (!fs.statSync(src).isFile()) continue;
@@ -280,10 +287,11 @@ export async function POST(req: NextRequest) {
         for (const e of rootEntries) {
           if (!e.isDirectory()) continue;
           if (NON_SEASON_DIRS.has(e.name.toLowerCase())) continue;
-          if (e.name === season) continue;
           const stack: { dir: string; rel: string }[] = [{ dir: path.join(league, e.name), rel: e.name }];
           while (stack.length) {
             const { dir, rel } = stack.shift()!;
+            // Never touch the target tree — its files are already in place.
+            if (dir === target || rel.startsWith(`${year}/${session}/`)) continue;
             let kids: fs.Dirent[];
             try { kids = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
             for (const k of kids) {
@@ -300,9 +308,9 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        // Prune now-empty stray folders.
+        // Prune now-empty stray folders (but never the target tree).
         const prune = (dir: string, depth: number): boolean => {
-          if (!fs.existsSync(dir)) return true;
+          if (!fs.existsSync(dir) || dir === target || dir === path.join(league, year)) return true;
           let kids: fs.Dirent[];
           try { kids = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
           let empty = true;
@@ -314,11 +322,24 @@ export async function POST(req: NextRequest) {
           return empty;
         };
         for (const e of rootEntries) {
-          if (!e.isDirectory() || NON_SEASON_DIRS.has(e.name.toLowerCase()) || e.name === season) continue;
+          if (!e.isDirectory() || NON_SEASON_DIRS.has(e.name.toLowerCase())) continue;
           prune(path.join(league, e.name), 0);
         }
 
-        return NextResponse.json({ ok: true, season, moved, dupesRemoved });
+        return NextResponse.json({ ok: true, year, session, moved, dupesRemoved });
+      }
+
+      case 'open_toolkit': {
+        // Launch the user's latest toolkit build (v1.7.1) — its own folder so
+        // it finds nexus-entry.enabled and the nexus_companion bundle.
+        const exe = 'C:' + path.sep + 'Users' + path.sep + (process.env.USERNAME || 'darkn')
+          + path.sep + 'Projects' + path.sep + 'APA Scoresheet Toolkit'
+          + path.sep + 'APA Scoresheet Toolkit v1.7.1' + path.sep + 'APA Scoresheet Toolkit.exe';
+        if (!fs.existsSync(exe)) {
+          return NextResponse.json({ error: `Toolkit not found: ${exe}` }, { status: 404 });
+        }
+        spawn(exe, [], { detached: true, cwd: path.dirname(exe), stdio: 'ignore', windowsHide: false }).unref();
+        return NextResponse.json({ ok: true, launched: exe });
       }
 
       case 'nexus_matches': {

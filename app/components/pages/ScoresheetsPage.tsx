@@ -168,6 +168,13 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
     return () => { cancelled = true; };
   }, [weekSel]);
 
+  const openToolkit = async () => {
+    await fetch('/api/apa', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'open_toolkit' }),
+    });
+  };
+
   const startHelper = async () => {
     setError('');
     const d = await fetch('/api/apa', {
@@ -318,7 +325,7 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
 
         {/* nexus helper */}
         <div className="rounded-lg p-4 space-y-3" style={{ background: 'rgba(10,15,20,0.7)', border: '1px solid rgba(250,204,21,0.15)' }}>
-          <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-amber-400/70">2 · Type into Nexus</div>
+          <div className="font-mono text-[9px] uppercase tracking-[0.3em] text-amber-400/70">2 · Type into Nexus (v1.7.1 · Opera companion)</div>
 
           {weeks.length > 0 && (
             <div className="grid grid-cols-2 gap-2">
@@ -359,15 +366,22 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
 
           <div className="flex items-center gap-3 flex-wrap">
             <button
-              onClick={() => void startHelper()}
-              disabled={!weekSel}
-              className="px-4 py-2 rounded font-mono text-[10px] uppercase tracking-widest bg-amber-500/10 border border-amber-500/40 text-amber-300 hover:bg-amber-500/20 disabled:opacity-40"
+              onClick={() => void openToolkit()}
+              className="px-4 py-2 rounded font-mono text-[10px] uppercase tracking-widest bg-amber-500/10 border border-amber-500/40 text-amber-300 hover:bg-amber-500/20"
             >
-              ▶ Start F9 helper
+              ▶ Open toolkit (Type into Nexus)
             </button>
             {nexus?.running && <span className="font-mono text-[10px] text-amber-300 animate-pulse">{nexus.message}</span>}
             {!nexus?.running && nexus?.message && <span className="font-mono text-[10px] text-white/40">{nexus.message}</span>}
           </div>
+          <p className="text-[10px] text-white/30 leading-relaxed">
+            v1.7.1 flow: in the toolkit pick the season league folder, open <span className="text-amber-300">Type into Nexus</span>,
+            choose the week + team matchup, click <span className="text-amber-300">Copy pairing code</span>, then in Opera GX paste it
+            into the <span className="text-amber-300">APA Toolkit Nexus Companion</span> popup and connect. In Nexus select the matching
+            session/division/week/matchup, then press <span className="font-mono">F9</span> once — the companion fills all five matches
+            through the page itself (wrong-week guard, Escape pauses, no auto-submit). One-time setup: load the
+            <span className="font-mono"> nexus_companion</span> folder as an unpacked extension in Opera GX (opera://extensions → Developer mode).
+          </p>
 
           {nexus?.running && rows.length > 0 && (
             <div className="rounded-lg p-3 font-mono text-[11px] space-y-0.5" style={{ background: 'rgba(0,0,0,0.4)' }}>
