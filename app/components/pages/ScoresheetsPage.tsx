@@ -44,9 +44,16 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
   const [processLog, setProcessLog] = useState('');
   const [pdfList, setPdfList] = useState<{ name: string; path: string; mtime: number }[]>([]);
   const [selectedPdf, setSelectedPdf] = useState('');
-  const [season, setSeason] = useState(() => {
-    if (typeof window === 'undefined') return '';
-    return localStorage.getItem('jarvis_apa_season') || `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
+  const nowD = new Date();
+  const defYear = nowD.getMonth() >= 10 ? String(nowD.getFullYear() + 1) : String(nowD.getFullYear());
+  const defSession = nowD.getMonth() === 11 || nowD.getMonth() <= 4 ? 'Spring' : nowD.getMonth() <= 7 ? 'Summer' : 'Fall';
+  const [year, setYear] = useState(() => {
+    if (typeof window === 'undefined') return defYear;
+    return localStorage.getItem('jarvis_apa_year') || defYear;
+  });
+  const [session, setSession] = useState(() => {
+    if (typeof window === 'undefined') return defSession;
+    return localStorage.getItem('jarvis_apa_session') || defSession;
   });
   const [legacyDivisions, setLegacyDivisions] = useState<string[]>([]);
   const [weekSel, setWeekSel] = useState('');
@@ -131,7 +138,7 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
     try {
       const d = await fetch('/api/apa', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op: 'process', pdfPath, season }),
+        body: JSON.stringify({ op: 'process', pdfPath, year, session }),
       }).then((r) => r.json()) as { ok?: boolean; output?: string; error?: string };
       if (d.error) setError(d.error);
       setProcessLog(d.output ?? d.error ?? '');
@@ -145,7 +152,7 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
     setError('');
     const d = await fetch('/api/apa', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ op: 'migrate', season }),
+      body: JSON.stringify({ op: 'migrate', year, session }),
     }).then((r) => r.json()) as { moved?: string[]; error?: string };
     if (d.error) { setError(d.error); return; }
     void loadConfig();
@@ -249,14 +256,14 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
             <div>
               <div className="font-mono text-[10px] uppercase tracking-widest text-amber-300 mb-1">Season layout</div>
               <p className="text-xs text-white/60">
-                {legacyDivisions.join(', ')} sit at the league root. Move them into season <span className="font-mono text-amber-300">{season}</span>?
+                {legacyDivisions.join(', ')} sit at the league root. Move them into <span className="font-mono text-amber-300">{year} / {session}</span>?
               </p>
             </div>
             <button
               onClick={() => void migrate()}
               className="px-3 py-2 rounded font-mono text-[10px] uppercase tracking-widest bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 shrink-0"
             >
-              Move into {season}
+              Move into {year} / {session}
             </button>
           </div>
         )}
@@ -282,13 +289,9 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
             <p className="font-mono text-[9px] text-white/25 truncate">PDFs scan: {dropFolder} → Downloads → league folder</p>
           )}
           <div className="flex items-center gap-2">
-            <span className="font-mono text-[9px] uppercase tracking-widest text-white/30">Season</span>
-            <input
-              value={season}
-              onChange={(e) => { setSeason(e.target.value); localStorage.setItem('jarvis_apa_season', e.target.value); }}
-              className="bg-black/40 border border-cyan-500/30 rounded px-2 py-1 text-cyan-100 font-mono text-xs w-36"
-            />
-            <span className="text-[10px] text-white/25 font-mono">{'files go to <league>\\<season>\\<division>\\Week N'}</span>
+            <span className="font-mono text-[9px] uppercase tracking-widest text-white/30">Season layout</span>
+            <span className="font-mono text-[10px] text-cyan-200">{year} / {session}</span>
+            <span className="text-[10px] text-white/25 font-mono">{'files go to <league>\\<year>\\<session>\\<division>\\Week N'}</span>
           </div>
           <div className="space-y-1 max-h-56 overflow-y-auto pr-1">
             {pdfList.length === 0 && <p className="text-xs text-white/35">No PDFs found in Downloads or the league folder.</p>}
