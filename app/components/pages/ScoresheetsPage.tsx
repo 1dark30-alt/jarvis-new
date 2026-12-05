@@ -47,8 +47,8 @@ export function ScoresheetsPage({ onNavigateHome }: { onNavigateHome: () => void
   const nowD = new Date();
   const defSession = nowD.getMonth() <= 5 ? 'spring' : nowD.getMonth() <= 7 ? 'summer' : 'fall';
   const [year, setYear] = useState(() => {
-    if (typeof window === 'undefined') return defYear;
-    return localStorage.getItem('jarvis_apa_year') || defYear;
+    if (typeof window === 'undefined') return String(nowD.getFullYear());
+    return localStorage.getItem('jarvis_apa_year') || String(nowD.getFullYear());
   });
   const [session, setSession] = useState(() => {
     if (typeof window === 'undefined') return defSession;
