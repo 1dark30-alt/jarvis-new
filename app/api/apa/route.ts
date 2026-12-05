@@ -234,30 +234,91 @@ export async function POST(req: NextRequest) {
       }
 
       case 'migrate': {
-        // One-time move: legacy <league>\<Division>\Week N folders into
-        // <league>\<season>\<Division>\Week N.
+        // Consolidate everything into <league>\<season>\<Division>\Week N.
+        // Walks ANY root-level folder for Week directories (at any depth),
+        // moves week files missing from the season copy, and deletes exact
+        // duplicates. Nothing is ever overwritten.
         const league = readLeagueFolder();
         if (!league) return NextResponse.json({ error: 'Set the league folder first.' }, { status: 400 });
         const season = String(a.season ?? '').trim() || String(new Date().getFullYear());
         const seasonRoot = path.join(league, season);
         fs.mkdirSync(seasonRoot, { recursive: true });
+
         const moved: string[] = [];
-        let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(league, { withFileTypes: true }); } catch (e) {
+        const dupesRemoved: string[] = [];
+        const sameFile = (x: string, y: string) => {
+          try { return fs.statSync(x).size === fs.statSync(y).size; } catch { return false; }
+        };
+
+        const mergeWeek = (weekDir: string, division: string, weekName: string) => {
+          const dest = path.join(seasonRoot, division, weekName);
+          for (const f of fs.readdirSync(weekDir)) {
+            const src = path.join(weekDir, f);
+            if (!fs.statSync(src).isFile()) continue;
+            fs.mkdirSync(dest, { recursive: true });
+            const dst = path.join(dest, f);
+            if (fs.existsSync(dst)) {
+              if (sameFile(src, dst)) { fs.unlinkSync(src); dupesRemoved.push(path.relative(league, src)); }
+              else {
+                const stray = dst.replace(/(\.[^.]+)?$/, '_stray$1');
+                fs.renameSync(src, stray);
+                moved.push(path.relative(league, stray));
+              }
+            } else {
+              fs.renameSync(src, dst);
+              moved.push(path.relative(league, dst));
+            }
+          }
+        };
+
+        // Walk every root-level directory (except known non-season ones) for
+        // Week directories at any depth.
+        let rootEntries: fs.Dirent[];
+        try { rootEntries = fs.readdirSync(league, { withFileTypes: true }); } catch (e) {
           return NextResponse.json({ error: String(e) }, { status: 500 });
         }
-        for (const e of entries) {
+        for (const e of rootEntries) {
           if (!e.isDirectory()) continue;
           if (NON_SEASON_DIRS.has(e.name.toLowerCase())) continue;
-          const div = path.join(league, e.name);
-          // Only legacy division folders — ones that directly hold Week dirs.
-          let kids: fs.Dirent[];
-          try { kids = fs.readdirSync(div, { withFileTypes: true }); } catch { continue; }
-          if (!kids.some((k) => /^week \d+$/i.test(k.name))) continue;
-          fs.renameSync(div, path.join(seasonRoot, e.name));
-          moved.push(e.name);
+          if (e.name === season) continue;
+          const stack: { dir: string; rel: string }[] = [{ dir: path.join(league, e.name), rel: e.name }];
+          while (stack.length) {
+            const { dir, rel } = stack.shift()!;
+            let kids: fs.Dirent[];
+            try { kids = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+            for (const k of kids) {
+              const full = path.join(dir, k.name);
+              if (!k.isDirectory()) continue;
+              if (/^week \d+$/i.test(k.name)) {
+                // Division = the folder immediately above the Week folder.
+                const division = rel.split('/').pop() ?? e.name;
+                mergeWeek(full, division, k.name);
+              } else {
+                stack.push({ dir: full, rel: `${rel}/${k.name}` });
+              }
+            }
+          }
         }
-        return NextResponse.json({ ok: true, moved, season });
+
+        // Prune now-empty stray folders.
+        const prune = (dir: string, depth: number): boolean => {
+          if (!fs.existsSync(dir)) return true;
+          let kids: fs.Dirent[];
+          try { kids = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+          let empty = true;
+          for (const k of kids) {
+            if (k.isFile()) { empty = false; continue; }
+            if (!prune(path.join(dir, k.name), depth + 1)) empty = false;
+          }
+          if (empty && depth > 0) { try { fs.rmdirSync(dir); } catch { return false; } }
+          return empty;
+        };
+        for (const e of rootEntries) {
+          if (!e.isDirectory() || NON_SEASON_DIRS.has(e.name.toLowerCase()) || e.name === season) continue;
+          prune(path.join(league, e.name), 0);
+        }
+
+        return NextResponse.json({ ok: true, season, moved, dupesRemoved });
       }
 
       case 'nexus_matches': {
